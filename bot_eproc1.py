@@ -1753,6 +1753,40 @@ def tentar_passar_tela_ja_logado(pagina, nome_tribunal, tentativas_espera=10):
     return False
 
 
+# ------------------------------------------------------------
+# CREDENCIAL RECUSADA: não insistir (evita bloquear o usuário no tribunal)
+# ------------------------------------------------------------
+PAUSA_CREDENCIAL_HORAS = float(os.getenv("EPROC_PAUSA_CREDENCIAL_HORAS", "3"))
+_PAUSADO_ATE = {}          # nome do tribunal -> datetime
+_MOTIVO_FALHA_LOGIN = {}   # nome do tribunal -> texto curto
+
+_RE_CREDENCIAL_RECUSADA = re.compile(
+    r"invalid username or password|usu[áa]rio ou senha inv[áa]lid|nome de usu[áa]rio ou senha"
+    r"|senha inv[áa]lida|credenciais? inv[áa]lid",
+    re.IGNORECASE,
+)
+_RE_CONTA_BLOQUEADA = re.compile(
+    r"account.{0,30}(disabled|locked|temporarily)|conta.{0,30}(bloquead|desativad|suspens)"
+    r"|usu[áa]rio.{0,30}(bloquead|desativad)",
+    re.IGNORECASE,
+)
+
+
+def login_foi_recusado(pagina):
+    """Lê a tela logo depois de enviar usuário/senha. Retorna 'senha', 'bloqueada' ou ''."""
+    for _ in range(3):
+        try:
+            pagina.wait_for_timeout(1500)
+            corpo = pagina.locator("body").inner_text(timeout=4000)
+        except Exception:
+            continue
+        if _RE_CONTA_BLOQUEADA.search(corpo):
+            return "bloqueada"
+        if _RE_CREDENCIAL_RECUSADA.search(corpo):
+            return "senha"
+    return ""
+
+
 def fazer_login_eproc(sessao, tribunal):
     nome = tribunal["nome"]
     print()
@@ -1844,6 +1878,18 @@ def fazer_login_eproc(sessao, tribunal):
             print(f"[{nome}] Falha no login por usuário/senha.")
             return False
 
+        recusa = login_foi_recusado(sessao.pagina)
+        if recusa:
+            texto = ("conta bloqueada/desativada pelo tribunal" if recusa == "bloqueada"
+                     else "usuário/senha recusados pelo tribunal")
+            _MOTIVO_FALHA_LOGIN[nome] = texto
+            _PAUSADO_ATE[nome] = datetime.now() + timedelta(hours=PAUSA_CREDENCIAL_HORAS)
+            print(f"[{nome}] ERRO: {texto}. Confira o usuário/senha nos Secrets do GitHub e entre "
+                  f"manualmente no site. Pausando este tribunal até {_PAUSADO_ATE[nome]:%H:%M} "
+                  f"para não repetir tentativas erradas (evita bloqueio da conta).")
+            diagnosticar_tela(sessao.pagina, f"{nome}_credencial_recusada")
+            return False
+
     totp_secret_bruto = os.getenv(tribunal["totp_secret_env"]) or ""
     totp_secret = totp_secret_bruto.replace(" ", "").strip().upper()
     verificar_e_aguardar_cloudflare(sessao.pagina)
@@ -1885,8 +1931,14 @@ def processar_eproc_tribunal(sessao, tribunal):
     """Retorna (sucesso: bool, detalhe_erro: str|None)."""
     nome = tribunal["nome"]
 
+    ate = _PAUSADO_ATE.get(nome)
+    if ate and datetime.now() < ate:
+        return False, (f"PAUSADO até {ate:%H:%M} — {_MOTIVO_FALHA_LOGIN.get(nome, 'login recusado')} "
+                       f"(corrija o Secret e rode de novo)")
+
+    _MOTIVO_FALHA_LOGIN.pop(nome, None)
     if not fazer_login_eproc(sessao, tribunal):
-        return False, "Falha no login (usuário/senha ou 2FA)"
+        return False, _MOTIVO_FALHA_LOGIN.get(nome) or "Falha no login (usuário/senha ou 2FA)"
 
     sessao.salvar_sessao()
 
