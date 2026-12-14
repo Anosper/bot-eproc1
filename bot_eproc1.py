@@ -7,8 +7,53 @@ from datetime import datetime, timedelta
 
 import pyotp
 from dotenv import load_dotenv
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, Locator
 import status_bots
+
+
+# ============================================================
+# BLINDAGEM: "Execution context was destroyed, most likely because of a navigation"
+# ============================================================
+# Durante o login do eproc a página redireciona várias vezes (portal -> SSO -> eproc). Se o bot
+# lê um elemento (count / is_visible / inner_text ...) bem na hora do redirecionamento, o
+# Playwright dá esse erro e o tribunal inteiro era abandonado no ciclo. Aqui cada leitura
+# é repetida algumas vezes, esperando a página assentar, antes de desistir.
+_ERROS_DE_NAVEGACAO = (
+    "execution context was destroyed",
+    "most likely because of a navigation",
+    "frame was detached",
+    "target page, context or browser has been closed",
+)
+
+
+def _e_erro_de_navegacao(erro):
+    texto = str(erro).lower()
+    return any(t in texto for t in _ERROS_DE_NAVEGACAO[:3])
+
+
+def _blindar_locator(nome_metodo):
+    original = getattr(Locator, nome_metodo)
+
+    def seguro(self, *args, **kwargs):
+        for tentativa in range(5):
+            try:
+                return original(self, *args, **kwargs)
+            except Exception as erro:
+                if tentativa < 4 and _e_erro_de_navegacao(erro):
+                    time.sleep(1.5)
+                    try:
+                        self.page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    except Exception:
+                        pass
+                    continue
+                raise
+
+    seguro.__name__ = nome_metodo
+    setattr(Locator, nome_metodo, seguro)
+
+
+for _m in ("count", "is_visible", "inner_text", "text_content", "get_attribute", "input_value", "is_enabled"):
+    _blindar_locator(_m)
 
 # ============================================================
 # SUPORTE A "PULAR ESPERA" APERTANDO ENTER NO TERMINAL
@@ -788,6 +833,23 @@ def abrir_consulta_processual(pagina):
     except Exception:
         pass
 
+    return False
+
+
+_abrir_consulta_processual_original = abrir_consulta_processual
+
+
+def abrir_consulta_processual(pagina):
+    for tentativa in range(3):
+        try:
+            return _abrir_consulta_processual_original(pagina)
+        except Exception as erro:
+            print(f"Aviso: erro ao abrir a Consulta Processual (tentativa {tentativa + 1}/3): {erro}")
+            try:
+                pagina.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+            pagina.wait_for_timeout(2000)
     return False
 
 
